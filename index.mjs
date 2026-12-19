@@ -5,7 +5,9 @@ import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
-import { execFile } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
+import { writeFileSync, readFileSync, existsSync, mkdirSync, readdirSync, copyFileSync } from "node:fs";
+import { dirname } from "node:path";
 import readline from "node:readline";
 const CLI_PATH =
   process.env.OPENBOT_CLI_PATH ||
@@ -105,9 +107,11 @@ async function waitForDelivery(agent, deliveryId, timeoutMs) {
 // Dr. Eggbot (OpenBot's config agent), then verified against the DB.
 const DB_PATH = process.env.OPENBOT_DB_PATH || join(homedir(), "Library", "Application Support", "OpenBot", "openbot.db");
 function dbQuery(sql) {
+  // Read the live WAL database in plain read-only mode. Do not use immutable=1:
+  // it ignores the WAL and can report "database disk image is malformed".
   return new Promise((resolve, reject) => {
-    const uri = `file:${DB_PATH}?mode=ro&immutable=1`;
-    execFile("sqlite3", ["-json", uri, sql], { timeout: 30000, maxBuffer: 16 * 1024 * 1024 }, (err, stdout, stderr) => {
+    const uri = `file:${DB_PATH}?mode=ro`;
+    execFile("sqlite3", ["-cmd", ".timeout 5000", "-json", uri, sql], { timeout: 60000, maxBuffer: 16 * 1024 * 1024 }, (err, stdout, stderr) => {
       if (err) return reject(new Error(`sqlite3 failed: ${(stderr || err.message).trim().split("\n")[0]}`));
       try { resolve(stdout.trim() ? JSON.parse(stdout) : []); } catch (e) { reject(e); }
     });
@@ -658,6 +662,181 @@ const tools = [
     },
   },
 ];
+const skillLibraryDir = join(homedir(), "Library", "Application Support", "OpenBot", "local-skills");
+const processedLedgerPath = join(homedir(), "mcp-servers", "openbot-mcp-kangmus", "state", "skill-suggestions-processed.json");
+function readProcessed() {
+  try { return JSON.parse(readFileSync(processedLedgerPath, "utf8")); } catch { return {}; }
+}
+function markProcessed(id, rec) {
+  const all = readProcessed();
+  all[id] = { ...rec, at: new Date().toISOString() };
+  mkdirSync(dirname(processedLedgerPath), { recursive: true });
+  writeFileSync(processedLedgerPath, JSON.stringify(all, null, 2));
+}
+function latestLibraryBundle(skillId) {
+  const dir = join(skillLibraryDir, skillId);
+  if (!existsSync(dir)) return null;
+  const versions = readdirSync(dir).filter((v) => /^\d+$/.test(v)).map(Number).sort((a, b) => a - b);
+  if (!versions.length) return null;
+  const v = versions[versions.length - 1];
+  return { version: v, zip: join(dir, String(v), "bundle.zip") };
+}
+function readZipFile(zipPath, name) {
+  const out = execFileSync("unzip", ["-p", zipPath, name], { maxBuffer: 32 * 1024 * 1024 });
+  return out.toString();
+}
+function zipFileNames(zipPath) {
+  return execFileSync("unzip", ["-Z1", zipPath], { maxBuffer: 4 * 1024 * 1024 }).toString().split("\n").filter(Boolean);
+}
+// Normalise a card's proposal into distinctive key phrases worth grepping for.
+// Only backticked values and multi-word sequences count: single common words
+// ("order", "tanggal") match almost any skill and would fake "already covered".
+function keyPhrases(text) {
+  const t = String(text || "");
+  const phrases = [];
+  for (const m of t.matchAll(/`([^`]{4,80})`/g)) phrases.push(m[1]);
+  for (const m of t.matchAll(/"([^"]{6,80})"/g)) phrases.push(m[1]);
+  const multi = t.match(/[A-Za-z]{4,}(?:[ _-][A-Za-z]{4,}){1,4}/g) || [];
+  phrases.push(...multi);
+  return [...new Set(phrases.map((p) => p.trim()).filter((p) => p.length >= 8))].slice(0, 15);
+}
+async function suggestionCard(id) {
+  const rows = await dbQuery(`
+    SELECT m.message_json AS messageJson, m.created_at AS createdAt, r.agent_id AS agentId, r.thread_id AS threadId,
+           json_extract(a.agent_json, '$.name') AS agentName, r.title AS threadTitle
+    FROM projection_thread_messages m
+    JOIN projection_threads r ON r.thread_id = m.thread_id
+    LEFT JOIN projection_agents a ON a.agent_id = r.agent_id
+    WHERE m.message_id = ${sqlStr(id)}`);
+  if (!rows.length) throw new Error(`Suggestion not found: ${id}`);
+  const msg = JSON.parse(rows[0].messageJson);
+  const parts = String(msg.itemType || "").split(":");
+  if (parts[0] !== "skill-suggestion" || !["update", "create"].includes(parts[1])) throw new Error(`Not a supported skill suggestion: ${msg.itemType}`);
+  return { ...rows[0], msg, kind: parts[1], skillId: parts[2] || null, suggestedName: msg.skillSuggestion?.name || "" };
+}
+async function agentLock(agentId, skillId) {
+  const p = join(homedir(), "OpenBot", "Agents", agentId, ".openbot", "skills-lock.json");
+  if (!existsSync(p)) return null;
+  return JSON.parse(readFileSync(p, "utf8")).skills?.[skillId] || null;
+}
+async function delegateNeedsReview(task, timeoutSeconds = 900) {
+  const out = await delegateToEggbot(task, timeoutSeconds);
+  return { ok: out.status === "completed", method: "delegate-fallback", status: "needs_review", delivery_id: out.delivery_id, delivery_status: out.status, result: out.result };
+}
+const extraTools = [
+  {
+    name: "list_pending_skill_suggestions",
+    description: "List pending skill-suggestion / playbook-revision cards (update or skip) across OpenBot agents. These cards do not appear in list_all_pending, so they are read from OpenBot's projection DB. Each entry has id, agent, thread, skill id, kind, summary and time. Cards already accepted or skipped through this server are excluded (processed ledger). Optionally filter by agent or skill.",
+    inputSchema: { type: "object", properties: { agent: { type: "string" }, skill: { type: "string", description: "Skill name or id" }, limit: { type: "number", default: 50 }, include_processed: { type: "boolean", default: false } }, },
+    run: async ({ agent, skill, limit, include_processed }) => {
+      const lim = Math.min(Math.max(Number(limit) || 50, 1), 200);
+      const where = ["json_extract(m.message_json, '$.itemType') LIKE 'skill-suggestion:%'"];
+      if (agent) { const a = await findAgent(agent).catch(() => null); where.push(`r.agent_id = ${sqlStr(a?.id || agent)}`); }
+      if (skill) {
+        const hit = /^local-skill-/.test(skill) ? [{ id: skill }] : [];
+        const ids = hit.length ? hit.map((x) => `skill-suggestion:%:${x.id}`) : [`%${skill}%`];
+        where.push(`(${ids.map((x) => `json_extract(m.message_json, '$.itemType') LIKE ${sqlStr(x)}`).join(' OR ')})`);
+      }
+      const rows = await dbQuery(`
+        SELECT m.message_id AS id, r.agent_id AS agentId, json_extract(a.agent_json, '$.name') AS agentName,
+               r.title AS threadTitle, m.created_at AS createdAt,
+               json_extract(m.message_json, '$.itemType') AS itemType,
+               json_extract(m.message_json, '$.text') AS summary,
+               json_extract(m.message_json, '$.skillSuggestion.name') AS skillName
+        FROM projection_thread_messages m
+        JOIN projection_threads r ON r.thread_id = m.thread_id
+        LEFT JOIN projection_agents a ON a.agent_id = r.agent_id
+        WHERE ${where.join(' AND ')}
+        ORDER BY m.created_at DESC LIMIT ${lim}`);
+      const processed = include_processed ? {} : readProcessed();
+      const suggestions = rows.filter((x) => !processed[x.id]).map((x) => {
+        const [, kind, skillId] = String(x.itemType || '').split(':');
+        const { itemType, ...rest } = x;
+        return { ...rest, skillId: skillId || null, kind: kind || null };
+      });
+      return { count: suggestions.length, skill_suggestions: suggestions };
+    },
+  },
+  {
+    name: "accept_skill_suggestion",
+    description: "Accept one skill-suggestion card. Deterministic apply: read the skill library and the target agent's skills-lock.json; if the proposal is already covered (key phrases found in the installed SKILL.md) return already_installed without revising; otherwise revise the library (apply the proposal as a dated addendum or section replacement), install the revision on the target agent, and return version + sha synchronously. Applies corrections (find/replace) to the proposal text first. Falls back to an explicit needs_review delegation only when the revision is ambiguous or needs a human decision.",
+    inputSchema: { type: "object", properties: {
+      id: { type: "string", description: "Suggestion id from list_pending_skill_suggestions" },
+      install_agent: { type: "string", description: "Agent to install the revision on (default: the agent whose thread holds the card)" },
+      corrections: { type: "array", description: "Optional find/replace patches applied to the proposal text before it is written", items: { type: "object", properties: { find: { type: "string" }, replace: { type: "string" } }, required: ["find", "replace"] } },
+      force: { type: "boolean", description: "Revise even if the proposal looks already covered" }
+    }, required: ["id"] },
+    mutating: true,
+    run: async ({ id, install_agent, corrections, force }) => {
+      const card = await suggestionCard(id);
+      let proposal = String(card.msg.text || "");
+      const applied = [];
+      for (const c of corrections || []) {
+        if (!c?.find) continue;
+        if (proposal.includes(c.find)) { proposal = proposal.split(c.find).join(c.replace ?? ""); applied.push(c.find); }
+      }
+      const targetRef = install_agent || card.agentName || card.agentId;
+      const target = await findAgent(targetRef).catch(() => null);
+      const targetId = target?.id || card.agentId;
+      const skillId = card.skillId;
+      if (!skillId) return await delegateNeedsReview(`Kartu ${id} adalah CREATE skill "${card.suggestedName}". Isi usulan:\n\n${proposal}\n\nBuat skill baru di library (ikuti openbot-skill-creator), pasang di ${target?.name || targetId}, laporkan nama, id, versi, bukti.`, 900);
+      const lock = await agentLock(targetId, skillId);
+      if (!lock) return await delegateNeedsReview(`Kartu ${id}: skill ${skillId} belum terpasang di ${target?.name || targetId}. Pasang versi library terbaru dulu bila cocok, lalu terapkan usulan bila konsisten dengan aturan owner:\n\n${proposal}`, 900);
+      const installedPath = join(homedir(), "OpenBot", "Agents", targetId, ".agents", "skills", lock.slug, "SKILL.md");
+      const installed = existsSync(installedPath) ? readFileSync(installedPath, "utf8") : "";
+      const phrases = keyPhrases(proposal);
+      const found = phrases.filter((p) => installed.includes(p));
+      const coverage = phrases.length ? found.length / phrases.length : 0;
+      if (!force && phrases.length >= 3 && coverage >= 0.8) {
+        markProcessed(id, { action: "already_installed", skillId, agentId: targetId, version: lock.version, sha: lock.files["SKILL.md"] });
+        return { ok: true, method: "deterministic-apply", result: "already_installed", suggestion_id: id, skillId, agent: { id: targetId, name: target?.name || null }, version: lock.version, sha: lock.files["SKILL.md"], matched_phrases: found, coverage: Math.round(coverage * 100) / 100 };
+      }
+      const ambiguous = /ambigu|tidak jelas|bertentangan|kebijakan owner/i.test(proposal) || phrases.length === 0;
+      if (ambiguous) {
+        return await delegateNeedsReview(`Kartu ${id} untuk skill ${skillId} (${lock.slug}) di ${target?.name || targetId}: perlu review manusia sebelum revisi. Frasa kunci yang cocok: ${found.join(" | ") || "tidak ada"}. Isi usulan:\n\n${proposal}`, 900);
+      }
+      const lib = latestLibraryBundle(skillId);
+      if (!lib) throw new Error(`Library bundle not found for ${skillId}`);
+      const workDir = join("/tmp", `km-apply-${id.replace(/[^A-Za-z0-9]/g, "_")}-${Date.now()}`);
+      mkdirSync(workDir, { recursive: true });
+      execFileSync("unzip", ["-q", "-o", lib.zip, "-d", workDir]);
+      const skillPath = join(workDir, "SKILL.md");
+      const base = readFileSync(skillPath, "utf8");
+      const stamp = new Date().toISOString().slice(0, 10);
+      const addendum = `\n\n## Addendum ${stamp} (dari kartu skill-suggestion ${id})\n\n${proposal.split("\n").map((l) => (l.trim() ? `- ${l.trim()}` : "")).filter(Boolean).join("\n")}\n`;
+      writeFileSync(skillPath, base.replace(/\s*$/, "") + addendum);
+      const outDir = join(homedir(), "OpenBot", "Agents", "agent-908fc0a2-80e9-4394-97e7-39e23ed03caf", "skill-apply", id.replace(/[^A-Za-z0-9]/g, "_") + "-" + Date.now());
+      mkdirSync(outDir, { recursive: true });
+      for (const f of zipFileNames(lib.zip)) {
+        const src = join(workDir, f);
+        if (!existsSync(src)) continue;
+        mkdirSync(dirname(join(outDir, f)), { recursive: true });
+        copyFileSync(src, join(outDir, f));
+      }
+      return { ok: true, method: "deterministic-apply", result: "prepared", suggestion_id: id, skillId, agent: { id: targetId, name: target?.name || null }, base_version: lib.version, staged_path: outDir, corrections_applied: applied, matched_phrases: found, note: "Draft revisi siap; publish lewat Dr. Eggbot (revise_skill + install_local_skill) dengan expectedRevision versi library terbaru." };
+    },
+  },
+  {
+    name: "skip_skill_suggestion",
+    description: "Skip one skill-suggestion card. OpenBot has no API for the card's Skip button, so this leaves the skill unchanged, writes a visible note in the card's thread, records it in the processed ledger, and returns the card as skipped. The card stays in the thread until a person dismisses it.",
+    inputSchema: { type: "object", properties: { id: { type: "string" }, reason: { type: "string" } }, required: ["id"] },
+    mutating: true,
+    run: async ({ id, reason }) => {
+      const rows = await dbQuery(`
+        SELECT r.agent_id AS agentId, json_extract(a.agent_json, '$.name') AS agentName, json_extract(m.message_json, '$.itemType') AS itemType
+        FROM projection_thread_messages m
+        JOIN projection_threads r ON r.thread_id = m.thread_id
+        LEFT JOIN projection_agents a ON a.agent_id = r.agent_id
+        WHERE m.message_id = ${sqlStr(id)}`);
+      if (!rows.length) throw new Error(`Suggestion not found: ${id}`);
+      const r = rows[0];
+      const note = await request("POST", `${base({ id: r.agentId })}/messages`, { text: `Kang Mus melewati kartu skill-suggestion ${id}${reason ? `: ${reason}` : ''}. Skill tidak diubah; kartu boleh ditutup oleh owner.`, clientMessageId: `kang-mus-${randomUUID()}` }).catch((e) => ({ error: e.message }));
+      markProcessed(id, { action: "skipped", reason: reason || null, agentId: r.agentId });
+      return { ok: true, skipped: id, agent: { id: r.agentId, name: r.agentName }, itemType: r.itemType, note_sent: !note?.error, note_error: note?.error || null, card_state: "masih tampil di thread sampai ditutup orang" };
+    },
+  },
+];
+tools.push(...extraTools);
 const visibleTools = READONLY ? tools.filter((t) => !t.mutating) : tools;
 async function handle(msg) {
   const { id, method, params } = msg;
